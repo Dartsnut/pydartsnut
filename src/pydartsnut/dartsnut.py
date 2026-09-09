@@ -18,6 +18,8 @@ import ctypes
 import ctypes.util
 from typing import List, Dict, Any, Optional, Union
 from ._input_handler import InputHandler, DartHit, ButtonStates, DartStates
+from ._controller_broker import APP_BUTTONS, ControllerBrokerReader
+from ._controller_input import DirectControllerReader
 
 _libc_path = ctypes.util.find_library("c")
 _libc = ctypes.CDLL(_libc_path, use_errno=True) if _libc_path else None
@@ -143,6 +145,21 @@ class Dartsnut:
             min_active_duration=args.min_active_duration,
             idle_unblock_duration=args.idle_unblock_duration,
         )
+        self._controller_mode = os.environ.get("DARTSNUT_CONTROLLER_MODE", "auto").lower()
+        if self._controller_mode not in ("auto", "broker", "direct", "off"):
+            self._controller_mode = "auto"
+        self._controller_broker = (
+            ControllerBrokerReader() if self._controller_mode in ("auto", "broker") else None
+        )
+        self._controller_direct = (
+            DirectControllerReader() if self._controller_mode in ("auto", "direct") else None
+        )
+        self._controller_cache = {}
+        self._controller_cache_at = 0.0
+        self._controller_handles = {}
+        self._controller_event_cursors = {}
+        self._controller_stale_after = 2.0
+        self._gpio_event_last = None
 
     def _open_render_semaphore(self) -> None:
         """Open or create shared render semaphore for low-latency wakeups."""
@@ -238,13 +255,18 @@ class Dartsnut:
 
     def close(self) -> None:
         """Release native resources held by this instance."""
-        if _libc is None or self._render_sem is None:
-            return
-        try:
-            _libc.sem_close(self._render_sem)
-        except Exception:
-            pass
-        self._render_sem = None
+        if _libc is not None and self._render_sem is not None:
+            try:
+                _libc.sem_close(self._render_sem)
+            except Exception:
+                pass
+            self._render_sem = None
+        if getattr(self, "_controller_broker", None) is not None:
+            self._controller_broker.close()
+            self._controller_broker = None
+        if getattr(self, "_controller_direct", None) is not None:
+            self._controller_direct.close()
+            self._controller_direct = None
 
     def __del__(self) -> None:
         self.close()
@@ -286,7 +308,7 @@ class Dartsnut:
                 darts.append([-1, -1])
         return darts
 
-    def get_buttons(self) -> ButtonStates:
+    def get_gpio_buttons(self) -> ButtonStates:
         """Get current button states from the hardware.
         
         Reads button states from shared memory with debouncing (30ms delay).
@@ -329,6 +351,85 @@ class Dartsnut:
                 self._button_states[k] = buttons[k]
             buttons[k] = self._button_states[k]
         return buttons
+
+    def get_buttons(self) -> ButtonStates:
+        """Return debounced GPIO and merged external-controller levels."""
+        buttons = self.get_gpio_buttons()
+        controller_states = self._read_controller_states()
+        hide_home = os.environ.get("DARTSNUT_CONTROLLER_ROLE", "game") == "game"
+        for state in controller_states.values():
+            for name, value in state.get("buttons", {}).items():
+                if hide_home and name == "btn_home":
+                    continue
+                buttons[name] = bool(buttons.get(name, False) or value)
+        return buttons
+
+    def _read_controller_states(self) -> Dict[str, dict]:
+        now = time.monotonic()
+        if now - self._controller_cache_at < 0.005:
+            return self._controller_cache
+        states = {}
+        if self._controller_broker is not None:
+            states = self._controller_broker.read()
+            if (
+                not states
+                and self._controller_mode == "auto"
+                and self._controller_broker.shm is None
+            ):
+                if self._controller_direct is None:
+                    self._controller_direct = DirectControllerReader()
+                states = self._controller_direct.poll()
+        elif self._controller_direct is not None:
+            states = self._controller_direct.poll()
+        self._controller_cache = states
+        self._controller_cache_at = now
+        return states
+
+    def get_controllers(self) -> List[Any]:
+        """Return handles for currently connected external controllers."""
+        states = self._read_controller_states()
+        handles = []
+        for controller_id, state in states.items():
+            public_id = str(state.get("id") or controller_id)
+            handle = self._controller_handles.get(public_id)
+            if handle is None:
+                handle = ControllerHandle(self, public_id)
+                self._controller_handles[public_id] = handle
+            handles.append(handle)
+        return handles
+
+    def _controller_state(self, controller_id: str) -> Optional[dict]:
+        states = self._read_controller_states()
+        state = states.get(controller_id)
+        if state is not None:
+            return state
+        return next(
+            (candidate for candidate in states.values()
+             if str(candidate.get("id")) == controller_id),
+            None,
+        )
+
+    def _controller_events(self, controller_id: str, stream: str = "handle") -> ButtonStates:
+        state = self._controller_state(controller_id)
+        result = {name: False for name in APP_BUTTONS}
+        if state is None:
+            return result
+        counts = state.get("press_counts", {})
+        cursor_key = (stream, controller_id)
+        generation = state.get("generation")
+        cursor_entry = self._controller_event_cursors.get(cursor_key)
+        if cursor_entry is None or cursor_entry[0] != generation:
+            self._controller_event_cursors[cursor_key] = (
+                generation,
+                {name: int(counts.get(name, 0)) for name in APP_BUTTONS},
+            )
+            return result
+        cursor = cursor_entry[1]
+        for name in APP_BUTTONS:
+            current = int(counts.get(name, 0))
+            result[name] = current > int(cursor.get(name, 0))
+            cursor[name] = current
+        return result
 
     def set_brightness(self, brightness: int) -> None:
         """Set the display brightness.
@@ -464,4 +565,58 @@ class Dartsnut:
             Button names: "btn_a", "btn_b", "btn_up", "btn_right", "btn_left",
             "btn_down", "btn_home", "btn_reserved".
         """
-        return self.input_handler.get_buttons()
+        # InputHandler normally samples ``engine.get_buttons()``.  That would
+        # recurse through our merged controller API, so sample the GPIO ABI
+        # directly for the legacy event stream and keep its own edge cursor.
+        gpio = self.get_gpio_buttons()
+        if self._gpio_event_last is None:
+            self._gpio_event_last = dict(gpio)
+            result = {name: bool(value) for name, value in gpio.items()}
+        else:
+            result = {
+                name: bool(value and not self._gpio_event_last.get(name, False))
+                for name, value in gpio.items()
+            }
+            self._gpio_event_last = dict(gpio)
+        merged_events = {name: False for name in result}
+        for controller_id in self._read_controller_states():
+            events = self._controller_events(controller_id, stream="merged")
+            for name, value in events.items():
+                if name == "btn_home" and os.environ.get("DARTSNUT_CONTROLLER_ROLE", "game") == "game":
+                    continue
+                merged_events[name] = merged_events.get(name, False) or value
+        for name, value in merged_events.items():
+            result[name] = result.get(name, False) or value
+        return result
+
+
+class ControllerHandle:
+    """Stable per-controller view returned by :meth:`Dartsnut.get_controllers`."""
+
+    def __init__(self, owner: Dartsnut, controller_id: str) -> None:
+        self._owner = owner
+        self.id = controller_id
+
+    @property
+    def connected(self) -> bool:
+        return self._owner._controller_state(self.id) is not None
+
+    def get_buttons(self) -> ButtonStates:
+        state = self._owner._controller_state(self.id)
+        buttons = dict(state.get("buttons", {})) if state else {name: False for name in APP_BUTTONS}
+        if os.environ.get("DARTSNUT_CONTROLLER_ROLE", "game") == "game":
+            buttons["btn_home"] = False
+        return buttons
+
+    def get_button_events(self) -> ButtonStates:
+        events = self._owner._controller_events(self.id)
+        if (
+            os.environ.get("DARTSNUT_CONTROLLER_ROLE", "game") == "game"
+            and "btn_home" in events
+        ):
+            events["btn_home"] = False
+        return events
+
+    def get_controller_axes(self) -> Dict[str, float]:
+        state = self._owner._controller_state(self.id)
+        return dict(state.get("axes", {"x": 0.0, "y": 0.0})) if state else {"x": 0.0, "y": 0.0}

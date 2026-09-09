@@ -221,6 +221,26 @@ while dartsnut.running:
 - `reset_blocking_state()`: Reset dart blocking state
 - `get_buttons()`: Get current button states with debouncing (returns dict)
 - `get_button_events()`: Get button press events (returns dict)
+- `get_controllers()`: Get stable handles for up to four connected controllers
+
+### Multiple controllers and analog axes
+
+```python
+controllers = dartsnut.get_controllers()
+for controller in controllers:
+    if controller.get_button_events()["btn_a"]:
+        print(controller.id, controller.get_controller_axes())
+```
+
+Each handle exposes independent button levels, press edges, and left-stick
+`x`/`y` values normalized to `[-1.0, 1.0]`. The opaque `id` remains stable
+when Linux can recover the physical controller identity. Existing
+`get_buttons()` and `get_button_events()` merge all controllers for older games.
+Controller HOME is reserved by firmware and hidden from Python games by default.
+
+`DARTSNUT_CONTROLLER_MODE` selects `auto` (default), `broker`, `direct`, or
+`off`. Production firmware uses the shared-memory broker; `direct` is intended
+for emulator and development use.
 - `set_brightness(brightness)`: Set display brightness (10-100)
 - `set_value(key, value)`: Store a value in the data store
 - `get_value(key, default=None)`: Retrieve a value from the data store
