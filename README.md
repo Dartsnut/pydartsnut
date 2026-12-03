@@ -13,6 +13,8 @@ pip install pydartsnut
 - Python >= 3.1
 - PIL/Pillow (for image handling, optional)
 
+Optional PCM playback requires Python 3.11 or newer: `pip install 'pydartsnut[audio]'`.
+
 ## Usage
 
 ### Initialize the module
@@ -64,6 +66,21 @@ dartsnut.update_frame_buffer(bytearray_data)
 ```
 
 The `update_frame_buffer()` method returns `True` if the frame was successfully updated, `False` if the display buffer is busy or in an invalid state.
+
+### Play audio
+
+Call `pydartsnut.audio.open_audio()` to open the default sound output. It
+returns `None` and logs the reason if audio is unavailable. The desktop
+emulator's mute setting uses silent output without changing sound completion.
+
+Call `sink.play(pcm, sample_rate, channels, volume=1.0, pitch=1.0, pan=0.0)`
+with decoded signed 16-bit little-endian PCM (mono or interleaved stereo).
+Volume is clamped to 0–1, the playback-rate multiplier to 0.125–8, and pan to
+-1 (left) through 1 (right). The return value is an opaque playback handle,
+or `None` if the sound was rejected. `sink.is_playing(handle)` reports when
+playback completes; `sink.set_effects(handle, volume=..., pitch=..., pan=...)`
+changes a playing sound. `sink.stop_all()` stops playback without closing the
+output. Always call `sink.close()` when done.
 
 ### Get dart positions (polling)
 
